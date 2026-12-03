@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { inflateSync } from 'node:zlib';
 import { createClient } from '../src/client.js';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==', 'base64');
@@ -42,9 +44,15 @@ test('images send Seedream options and request one PNG for transparency', async 
     },
   });
 
-  assert.deepEqual(await client.generateImage({
+  const image = await client.generateImage({
     prompt: 'Fox', aspectRatio: '1:1', resolution: '1.5K', background: 'transparent',
-  }), { bytes: png, mediaType: 'image/png', model: 'bytedance-seed/seedream-5-5', costUsd: 0.035 });
+  });
+  assert.deepEqual(image, { bytes: png, mediaType: 'image/png', model: 'bytedance-seed/seedream-5-5', costUsd: 0.035 });
+  // This fixture is one unfiltered RGBA pixel in a single IDAT chunk.
+  assert.equal(image.bytes[25], 6);
+  assert.equal(image.bytes.toString('ascii', 37, 41), 'IDAT');
+  const scanline = inflateSync(image.bytes.subarray(41, 41 + image.bytes.readUInt32BE(33)));
+  assert.deepEqual(scanline, Buffer.from([0, 0, 0, 0, 0]));
 });
 
 test('4K requires an explicit compatible image model', async () => {
@@ -136,11 +144,70 @@ test('music rejects truncated, failed, and invalid audio streams', async () => {
     [streamResponse(audioEvent(mp3.toString('base64'))), /ended before completion/],
     [streamResponse('data: {"error":{"message":"Provider disconnected"}}\n\n'), /Provider disconnected/],
     [streamResponse(audioEvent('aGVsbG8='), 'data: [DONE]\n\n'), /invalid MP3/],
+    [streamResponse(audioEvent(mp3.subarray(0, 5).toString('base64')), 'data: [DONE]\n\n'), /invalid MP3/],
+    [streamResponse(audioEvent(Buffer.concat([mp3, mp3.subarray(0, -1)]).toString('base64')), 'data: [DONE]\n\n'), /invalid MP3/],
     [streamResponse('data: [DONE]\n\n'), /no audio data/],
   ]) {
     const client = createClient({ apiKey: 'test-key', fetchImpl: async () => response });
     await assert.rejects(client.generateMusic({ prompt: 'Piano' }), expected);
   }
+});
+
+test('music accepts complete padded MPEG-2 frames with ID3 tags', async () => {
+  const frame = Buffer.alloc(209);
+  frame.writeUInt32BE(0xfff38264);
+  const prefix = Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 1, 0]);
+  const suffix = Buffer.alloc(128);
+  suffix.write('TAG');
+  const bytes = Buffer.concat([prefix, frame, frame, suffix]);
+  const client = createClient({
+    apiKey: 'test-key',
+    fetchImpl: async () => streamResponse(audioEvent(bytes.toString('base64')), 'data: [DONE]\n\n'),
+  });
+  assert.deepEqual((await client.generateMusic({ prompt: 'Piano' })).bytes, bytes);
+});
+
+test('requests expose rate limits and upstream failures with status codes', async () => {
+  for (const [status, code] of [[429, 'RATE_LIMITED'], [503, 'PROVIDER_ERROR'], [400, 'HTTP_ERROR']]) {
+    const client = createClient({
+      apiKey: 'test-key',
+      fetchImpl: async () => Response.json({ error: { message: 'Try later' } }, {
+        status, headers: { 'Retry-After': '12' },
+      }),
+    });
+    await assert.rejects(client.generateImage({ prompt: 'Fox' }), { status, code, retryAfter: '12' });
+  }
+});
+
+test('requests distinguish cancellation from deadlines, including during response streaming', async () => {
+  const apiKey = 'test-key';
+  const controller = new AbortController();
+  let requests = 0;
+  const client = createClient({
+    apiKey,
+    fetchImpl: async (_url, { signal }) => {
+      requests += 1;
+      const body = new ReadableStream({
+        start(stream) {
+          signal.addEventListener('abort', () => stream.error(signal.reason), { once: true });
+          controller.abort('private reason');
+        },
+      });
+      return new Response(body);
+    },
+  });
+  await assert.rejects(client.generateMusic({ prompt: 'Piano', signal: controller.signal }), {
+    code: 'ABORTED', message: 'The OpenRouter request was cancelled.',
+  });
+  await assert.rejects(client.generateMusic({ prompt: 'Piano', signal: controller.signal }), { code: 'ABORTED' });
+  assert.equal(requests, 1);
+
+  const timed = createClient({
+    apiKey, timeoutMs: 5,
+    fetchImpl: async (_url, { signal }) => { await delay(1000, undefined, { signal }); },
+  });
+  await assert.rejects(timed.generateImage({ prompt: 'Fox' }), { code: 'TIMEOUT', message: /5 ms/ });
+  assert.throws(() => createClient({ apiKey, timeoutMs: 0 }), /positive integer/);
 });
 
 test('music exposes recitation in finish reasons and provider errors', async () => {

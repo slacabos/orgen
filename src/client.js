@@ -111,7 +111,7 @@ async function readMusic(response, apiKey, requestedModel) {
     if (error || finishReason === 'error' || finishReason === 'content_filter' ||
         mentionsRecitation(finishReason) || mentionsRecitation(choice?.native_finish_reason)) {
       const details = providerErrorDetails(error, apiKey, choice);
-      throw new Error(`OpenRouter audio generation failed.${details ? ` ${details}` : ''}`);
+      throw requestError('PROVIDER_ERROR', `OpenRouter audio generation failed.${details ? ` ${details}` : ''}`);
     }
     const cost = chunk?.usage?.cost;
     if (Number.isFinite(cost)) costUsd = cost;
@@ -122,13 +122,37 @@ async function readMusic(response, apiKey, requestedModel) {
   throw new Error('The OpenRouter audio stream ended before completion.');
 }
 
-export function createClient({ apiKey, fetchImpl = fetch } = {}) {
+function requestError(code, message, properties) {
+  return Object.assign(new Error(message), { code, ...properties });
+}
+
+function retryAfterHeader(response) {
+  const value = response.headers.get('retry-after');
+  if (value === null) return;
+  if (/^\d{1,15}$/.test(value)) return value;
+  if (/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) return value;
+}
+
+export function validateTimeout(timeoutMs) {
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    throw new Error('The timeout must be a positive integer no greater than 2147483647 milliseconds.');
+  }
+}
+
+export function createClient({ apiKey, fetchImpl = fetch, timeoutMs = 180_000 } = {}) {
   const key = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!key) throw new Error('An OpenRouter API key is required.');
+  validateTimeout(timeoutMs);
 
-  async function request(endpoint, payload, readResponse) {
-    const signal = AbortSignal.timeout(180_000);
+  async function request(endpoint, payload, readResponse, callerSignal) {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const cancellation = new AbortController();
+    const abort = () => cancellation.abort();
+    if (callerSignal?.aborted) abort();
+    else callerSignal?.addEventListener('abort', abort, { once: true });
+    const signal = AbortSignal.any([cancellation.signal, deadline]);
     try {
+      signal.throwIfAborted();
       let response;
       try {
         response = await fetchImpl(`${apiUrl}/${endpoint}`, {
@@ -139,24 +163,42 @@ export function createClient({ apiKey, fetchImpl = fetch } = {}) {
           signal,
         });
       } catch {
-        throw new Error('Could not connect to OpenRouter.');
+        throw requestError('NETWORK_ERROR', 'Could not connect to OpenRouter.');
       }
 
       if (!response.ok) {
         const result = await response.json().catch(() => {});
         const details = providerErrorDetails(result?.error, key);
-        throw new Error(`OpenRouter returned HTTP ${response.status}.${details ? ` ${details}` : ''}`);
+        const { status } = response;
+        const code = status === 429 ? 'RATE_LIMITED' : status >= 500 ? 'PROVIDER_ERROR' : 'HTTP_ERROR';
+        const retryAfter = retryAfterHeader(response);
+        const message = `OpenRouter returned HTTP ${status}.${status === 429 ? ' Rate limit reached.' : ''}`;
+        throw requestError(code, message + (details ? ` ${details}` : ''), {
+          status,
+          ...(retryAfter ? { retryAfter } : {}),
+        });
       }
-      return await readResponse(response);
+      const result = await readResponse(response);
+      signal.throwIfAborted();
+      return result;
     } catch (error) {
-      if (signal.aborted) throw new Error('The OpenRouter request timed out after three minutes.');
-      if (error instanceof TypeError) throw new Error('The OpenRouter connection closed before completion.');
+      if (signal.aborted) {
+        if (signal.reason === deadline.reason) {
+          throw requestError('TIMEOUT', `The OpenRouter request timed out after ${timeoutMs} ms.`);
+        }
+        throw requestError('ABORTED', 'The OpenRouter request was cancelled.');
+      }
+      if (error instanceof TypeError) {
+        throw requestError('NETWORK_ERROR', 'The OpenRouter connection closed before completion.');
+      }
       throw error;
+    } finally {
+      callerSignal?.removeEventListener('abort', abort);
     }
   }
 
   return {
-    async generateImage({ prompt, model = defaultImageModel, aspectRatio, resolution, background, referenceImage }) {
+    async generateImage({ prompt, model = defaultImageModel, aspectRatio, resolution, background, referenceImage, signal }) {
       validatePrompt(prompt);
       validateImageOptions({ model, resolution, background });
       const transparent = background === 'transparent';
@@ -181,7 +223,8 @@ export function createClient({ apiKey, fetchImpl = fetch } = {}) {
         });
         if (result?.error) {
           const message = providerError(result.error.message, key);
-          throw new Error(message ? `OpenRouter image generation failed. ${message}` : 'OpenRouter image generation failed.');
+          const details = message ? ` ${message}` : '';
+          throw requestError('PROVIDER_ERROR', `OpenRouter image generation failed.${details}`);
         }
         const image = result?.data?.[0];
         const bytes = decodeBase64(image?.b64_json, 'image');
@@ -192,10 +235,10 @@ export function createClient({ apiKey, fetchImpl = fetch } = {}) {
           model: typeof result.model === 'string' && result.model.trim() ? result.model : model,
           costUsd: Number.isFinite(cost) ? cost : null,
         };
-      });
+      }, signal);
     },
 
-    async generateMusic({ prompt, full = false }) {
+    async generateMusic({ prompt, full = false, signal }) {
       validatePrompt(prompt);
       const model = full ? fullModel : clipModel;
       return request('chat/completions', {
@@ -204,7 +247,7 @@ export function createClient({ apiKey, fetchImpl = fetch } = {}) {
         modalities: ['text', 'audio'],
         audio: { format: 'mp3' },
         stream: true,
-      }, (response) => readMusic(response, key, model));
+      }, (response) => readMusic(response, key, model), signal);
     },
   };
 }

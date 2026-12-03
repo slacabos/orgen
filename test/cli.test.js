@@ -145,6 +145,16 @@ test('CLI saves the returned bytes atomically and uses the requested credential 
   });
   assert.match(existing.stderr, /already exists/);
 
+  const extensionlessCollision = await cli(['image', 'Fox', '-o', output], {
+    credentials: { get() { assert.fail('Existing output should fail before generation'); } },
+  });
+  assert.match(extensionlessCollision.stderr, /already exists.*fox\.png/);
+
+  const unsupported = await cli(['image', 'Fox', '-o', join(folder, 'fox.txt')], {
+    credentials: { get() { assert.fail('Unsupported extension should fail before generation'); } },
+  });
+  assert.match(unsupported.stderr, /Unsupported image output extension \.txt/);
+
   const mismatch = await cli(['image', 'Fox', '-o', join(folder, 'wrong.jpg')], {
     env: { OPENROUTER_API_KEY: 'env-key' }, fetchImpl: async () => imageResponse(),
   });
@@ -393,6 +403,122 @@ test('JSON batches keep successful outputs, continue after failures, and report 
   assert.deepEqual(await readFile(fox), png);
   assert.deepEqual(await readFile(bear + '.png'), png);
   assert.deepEqual((await readdir(root)).sort(), ['assets', 'bear.txt', 'jobs.json']);
+});
+
+test('resuming an interrupted batch verifies saved files and preserves accumulated costs', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'orgen-resume-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const checkpoint = join(root, 'checkpoint.json');
+  const manifest = join(root, 'jobs.json');
+  const jobs = ['saved', 'retry', 'interrupted', 'untouched'].map((prompt) => ({
+    prompt, output: join(root, `${prompt}.png`),
+  }));
+  await writeFile(manifest, JSON.stringify(jobs));
+  const args = ['image', '--batch', manifest, '--checkpoint', checkpoint, '--json'];
+  const env = { OPENROUTER_API_KEY: 'not-in-checkpoint' };
+  const controller = new AbortController();
+  const response = (cost, b64 = png.toString('base64')) => Response.json({
+    data: [{ b64_json: b64 }], usage: { cost },
+  });
+
+  const first = await cli(args, {
+    env, signal: controller.signal,
+    async fetchImpl(_url, { body, signal }) {
+      const { prompt } = JSON.parse(body);
+      if (prompt === 'saved') return response(0.05);
+      if (prompt === 'retry') {
+        // OpenRouter returned a JPEG for the requested .png path and reported a cost.
+        return response(0.02, Buffer.from([0xff, 0xd8, 0xff]).toString('base64'));
+      }
+      assert.equal(prompt, 'interrupted');
+      const disk = JSON.parse(await readFile(checkpoint, 'utf8'));
+      assert.equal(disk.knownCostUsd, 0.07);
+      assert.equal(disk.records[0].result.path, jobs[0].output);
+      controller.abort();
+      signal.throwIfAborted();
+    },
+  });
+  assert.equal(first.code, 130);
+  assert.equal(JSON.parse(first.stdout).results[2].code, 'ABORTED');
+  assert.doesNotMatch(await readFile(checkpoint, 'utf8'), /not-in-checkpoint/);
+  assert.equal((await readdir(root)).includes('checkpoint.json.lock'), false);
+
+  const requests = [];
+  const resumed = await cli([...args, '--resume'], {
+    env,
+    async fetchImpl(_url, { body }) {
+      requests.push(JSON.parse(body).prompt);
+      return response(0.03);
+    },
+  });
+  assert.equal(resumed.code, 0);
+  assert.deepEqual(requests, ['retry', 'interrupted', 'untouched']);
+  assert.equal(JSON.parse(resumed.stdout).knownCostUsd, 0.16);
+
+  const completed = await cli([...args, '--resume'], {
+    credentials: { get() { assert.fail('Completed batch should not look up credentials'); } },
+  });
+  assert.deepEqual(completed, resumed);
+
+  await writeFile(jobs[0].output, 'modified asset');
+  const modified = await cli([...args, '--resume'], {
+    credentials: { get() { assert.fail('Modified output should block a paid retry'); } },
+  });
+  assert.match(JSON.parse(modified.stdout).results[0].error, /already exists/);
+  assert.equal(await readFile(jobs[0].output, 'utf8'), 'modified asset');
+  await rm(jobs[0].output);
+  const missing = await cli([...args, '--resume'], { env, fetchImpl: async () => response(0.01) });
+  assert.equal(missing.code, 0);
+  assert.equal(JSON.parse(missing.stdout).knownCostUsd, 0.17);
+  assert.deepEqual(await readFile(jobs[0].output), png);
+
+  await writeFile(manifest, JSON.stringify(jobs.toReversed()));
+  const changed = await cli([...args, '--resume']);
+  assert.match(changed.stderr, /does not match this manifest/);
+});
+
+test('batch checkpoints reject output collisions and concurrent owners', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'orgen-checkpoint-lock-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const manifest = join(root, 'jobs.json');
+  const checkpoint = join(root, 'checkpoint.json');
+  const output = join(root, 'fox.png');
+  await writeFile(manifest, JSON.stringify([{ prompt: 'Fox', output }]));
+  const args = ['image', '--batch', manifest, '--checkpoint'];
+  assert.match((await cli([...args, output])).stderr, /separate from all job outputs/);
+
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const first = cli([...args, checkpoint], {
+    env: { OPENROUTER_API_KEY: 'test-key' },
+    async fetchImpl() {
+      entered.resolve();
+      await finish.promise;
+      return Response.json({ data: [{ b64_json: png.toString('base64') }] });
+    },
+  });
+  await entered.promise;
+  try {
+    const concurrent = await cli([...args, checkpoint, '--resume']);
+    assert.match(concurrent.stderr, /checkpoint is locked/);
+  } finally {
+    finish.resolve();
+  }
+  assert.equal((await first).code, 0);
+  assert.match((await cli([...args, checkpoint])).stderr, /checkpoint already exists/);
+});
+
+test('CLI validates timeout arguments and reports rate limits and Retry-After', async () => {
+  for (const value of ['', '0', '1.5', 'Infinity']) {
+    const invalid = await cli(['image', 'Fox', '--timeout', value]);
+    assert.match(invalid.stderr, /timeout/i);
+  }
+  const limited = await cli(['image', 'Fox', '--timeout', '1'], {
+    env: { OPENROUTER_API_KEY: 'test-key' },
+    fetchImpl: async () => new Response(null, { status: 429, headers: { 'Retry-After': '10' } }),
+  });
+  assert.equal(limited.code, 1);
+  assert.match(limited.stderr, /HTTP 429.*Retry-After: 10/);
 });
 
 test('invalid batch inputs and reference files fail before credential lookup', async (t) => {

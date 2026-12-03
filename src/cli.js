@@ -4,8 +4,9 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
-import { createClient, validateImageOptions } from './client.js';
-import { mediaExtensions, referenceImageType } from './media.js';
+import { digest, openCheckpoint } from './checkpoint.js';
+import { createClient, validateImageOptions, validateTimeout } from './client.js';
+import { imageOutputExtensions, mediaExtensions, referenceImageType } from './media.js';
 import { createCredentialStore } from './windows-credentials.js';
 
 const commonOptions = {
@@ -14,6 +15,9 @@ const commonOptions = {
   json: { type: 'boolean' },
   'prompt-file': { type: 'string' },
   batch: { type: 'string' },
+  checkpoint: { type: 'string' },
+  resume: { type: 'boolean' },
+  timeout: { type: 'string' },
 };
 const usd = new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', maximumFractionDigits: 20,
@@ -31,6 +35,9 @@ Run orgen <command> --help for options.`,
   -o, --output <path>    Destination for one image (default: generated name in current directory)
   --prompt-file <path>   Read the prompt from a UTF-8 file
   --batch <path>         Generate one image per job in a JSON manifest
+  --checkpoint <path>    Save batch progress and reported costs
+  --resume               Resume the batch from --checkpoint
+  --timeout <seconds>    Limit each OpenRouter request (default: 180)
   --json                 Print path, model, and cost as JSON
   --reference <path>     Guide generation with a PNG, JPEG, or WebP image
   --model <id>           OpenRouter image model (default: bytedance-seed/seedream-5-5)
@@ -43,6 +50,9 @@ Run orgen <command> --help for options.`,
   -o, --output <path>    Destination for one MP3 (default: generated name in current directory)
   --prompt-file <path>   Read the prompt from a UTF-8 file
   --batch <path>         Generate one track per job in a JSON manifest
+  --checkpoint <path>    Save batch progress and reported costs
+  --resume               Resume the batch from --checkpoint
+  --timeout <seconds>    Limit each OpenRouter request (default: 180)
   --json                 Print path, model, and cost as JSON
   --full                 Generate a full track (default: 30-second clip)
   -h, --help             Show command help`,
@@ -148,27 +158,34 @@ function prepareJob(command, prompt, output, background) {
       (typeof output !== 'string' || !output.trim() || /[\\/]$/.test(output))) {
     throw new Error('Provide a valid output file path.');
   }
-  const path = resolve(output ?? `${command}-${randomUUID()}`);
-  let preflightPath;
-  if (command === 'music') {
-    preflightPath = pathForMedia(path, 'audio/mpeg');
-  } else if (background === 'transparent') {
-    preflightPath = pathForMedia(path, 'image/png');
-  } else if (extname(path)) {
-    preflightPath = path;
-  }
-  return { prompt, path, preflightPath };
+  const explicitPath = output === undefined ? null : resolve(output);
+  const path = explicitPath ?? resolve(`${command}-${randomUUID()}`);
+  return { prompt, path, explicitPath, candidates: outputCandidates(path, command, background) };
 }
 
-async function checkOutputAvailable(path) {
-  if (!path) return;
-  try {
-    await lstat(path);
-  } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
+function outputCandidates(path, command, background) {
+  if (command === 'music') {
+    return [pathForMedia(path, 'audio/mpeg')];
   }
-  throw new Error(`Output already exists: ${path}`);
+  if (background === 'transparent') return [pathForMedia(path, 'image/png')];
+  const extension = extname(path);
+  if (!extension) return imageOutputExtensions.map(([suffix]) => path + suffix);
+  if (!imageOutputExtensions.some((suffixes) => suffixes.includes(extension.toLowerCase()))) {
+    throw new Error(`Unsupported image output extension ${extension}. Use ${imageOutputExtensions.flat().join(', ')}.`);
+  }
+  return [path];
+}
+
+async function checkOutputAvailable(paths) {
+  for (const path of paths) {
+    try {
+      await lstat(path);
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw error;
+    }
+    throw new Error(`Output already exists: ${path}`);
+  }
 }
 
 async function saveOutput(path, bytes) {
@@ -200,41 +217,79 @@ function formatCost(costUsd) {
   return costUsd === null ? 'unavailable' : usd.format(costUsd);
 }
 
-async function generateAndSave(job, generate, recordCost) {
+async function generateAsset(job, generate, recordCost) {
   const { bytes, mediaType, model, costUsd } = await generate(job.prompt);
   recordCost(costUsd);
   const path = pathForMedia(job.path, mediaType);
-  await saveOutput(path, bytes);
-  return { path, model, costUsd };
+  return { bytes, result: { path, model, costUsd } };
 }
 
-async function runBatch(jobs, generate, { json, output, errorOutput }) {
+function jobFailure(index, error, costUsd) {
+  const result = { index, error: error.message, costUsd };
+  for (const key of ['code', 'status', 'retryAfter']) {
+    if (error[key] !== undefined) result[key] = error[key];
+  }
+  return result;
+}
+
+function retryHint(retryAfter) {
+  return retryAfter ? ` Retry-After: ${retryAfter}.` : '';
+}
+
+async function runBatch(jobs, generate, { json, output, errorOutput, checkpoint, signal }) {
   const results = [];
   let failures = 0;
   for (const [offset, job] of jobs.entries()) {
+    if (signal?.aborted) break;
     const index = offset + 1;
+    const saved = await checkpoint?.savedResult(offset);
+    if (saved) {
+      results.push(saved);
+      if (!json) output.write(saved.path + '\n');
+      continue;
+    }
+
     let costUsd = null;
+    let result;
+    let asset;
     try {
-      await checkOutputAvailable(job.preflightPath);
-      const result = await generateAndSave(job, generate, (cost) => {
+      await checkOutputAvailable(job.candidates);
+      asset = await generateAsset(job, generate, (cost) => {
         costUsd = cost;
         if (!json) errorOutput.write(`Job ${index} cost: ${formatCost(cost)}\n`);
       });
-      results.push({ index, ...result });
-      if (!json) output.write(result.path + '\n');
+      result = { index, ...asset.result };
     } catch (error) {
+      result = jobFailure(index, error, costUsd);
+    }
+
+    // Record the expected bytes before installing the file so resume can verify an interrupted save.
+    await checkpoint?.record(result, { bytes: asset?.bytes });
+    if (asset) {
+      try {
+        await saveOutput(result.path, asset.bytes);
+      } catch (error) {
+        result = jobFailure(index, error, costUsd);
+        await checkpoint?.record(result, { newCost: null });
+      }
+    }
+    results.push(result);
+    if (result.error !== undefined) {
       failures += 1;
-      results.push({ index, error: error.message, costUsd });
-      if (!json) errorOutput.write(`Job ${index}: ${error.message}\n`);
+      if (!json) errorOutput.write(`Job ${index}: ${result.error}${retryHint(result.retryAfter)}\n`);
+    } else if (!json) {
+      output.write(result.path + '\n');
     }
   }
   // Remove floating-point addition noise before displaying the USD subtotal.
-  const knownCostUsd = Number(results.reduce((sum, result) => sum + (result.costUsd ?? 0), 0).toPrecision(15));
+  const knownCostUsd = checkpoint?.knownCostUsd ??
+    Number(results.reduce((sum, result) => sum + (result.costUsd ?? 0), 0).toPrecision(15));
   if (json) {
     output.write(JSON.stringify({ results, knownCostUsd }) + '\n');
   } else {
-    errorOutput.write(`Batch: ${jobs.length - failures} saved, ${failures} failed. Known cost: ${usd.format(knownCostUsd)}.\n`);
+    errorOutput.write(`Batch: ${results.length - failures} saved, ${failures} failed. Known cost: ${usd.format(knownCostUsd)}.\n`);
   }
+  if (signal?.aborted) return 130;
   return failures ? 1 : 0;
 }
 
@@ -245,6 +300,7 @@ export async function run(argv, {
   errorOutput = process.stderr,
   credentials = createCredentialStore(),
   fetchImpl,
+  signal,
   readKey = () => promptForKey(input, errorOutput),
 } = {}) {
   const [command, ...args] = argv;
@@ -287,6 +343,19 @@ export async function run(argv, {
     if (batch && (positionals.length || values['prompt-file'] !== undefined || values.output !== undefined)) {
       throw new Error('Use --batch by itself for prompts and output paths. Set them in the manifest.');
     }
+    const checkpointOption = values.checkpoint;
+    if (checkpointOption !== undefined && (!batch || !checkpointOption.trim())) {
+      throw new Error('Provide a checkpoint path with --checkpoint and --batch.');
+    }
+    if (values.resume && checkpointOption === undefined) {
+      throw new Error('Use --resume with --batch and --checkpoint <path>.');
+    }
+    let timeoutMs;
+    if (values.timeout !== undefined) {
+      if (!/^\d+$/.test(values.timeout)) throw new Error('Provide --timeout as a positive whole number of seconds.');
+      timeoutMs = Number(values.timeout) * 1000;
+      validateTimeout(timeoutMs);
+    }
 
     const imageOptions = {
       model: values.model,
@@ -309,25 +378,65 @@ export async function run(argv, {
     } else {
       const prompt = await readPrompt(positionals, values['prompt-file']);
       const job = prepareJob(command, prompt, values.output, values.background);
-      await checkOutputAvailable(job.preflightPath);
+      await checkOutputAvailable(job.candidates);
       jobs = [job];
     }
-    const { key } = await resolveCredential(env, credentials);
-    const client = createClient({ apiKey: key, fetchImpl });
-    const generate = command === 'image'
-      ? (prompt) => client.generateImage({ prompt, ...imageOptions })
-      : (prompt) => client.generateMusic({ prompt, full: values.full });
-    if (batch) {
-      return await runBatch(jobs, generate, { json: values.json, output, errorOutput });
+    let client;
+    async function getClient() {
+      const { key } = await resolveCredential(env, credentials);
+      return createClient({ apiKey: key, fetchImpl, timeoutMs });
+    }
+    if (checkpointOption === undefined) {
+      client = getClient();
+      await client;
+    }
+    async function generate(prompt) {
+      const api = await (client ??= getClient());
+      return command === 'image'
+        ? api.generateImage({ prompt, ...imageOptions, signal })
+        : api.generateMusic({ prompt, full: values.full, signal });
     }
 
-    const result = await generateAndSave(jobs[0], generate, (cost) => {
+    if (batch) {
+      let checkpoint;
+      if (checkpointOption !== undefined) {
+        const checkpointPath = resolve(checkpointOption);
+        const pathKey = (path) => process.platform === 'win32' ? path.toLowerCase() : path;
+        const reserved = new Set([pathKey(checkpointPath), pathKey(`${checkpointPath}.lock`)]);
+        if (jobs.some(({ candidates }) => candidates.some((path) => reserved.has(pathKey(path))))) {
+          throw new Error('The batch checkpoint and its lock must use paths separate from all job outputs.');
+        }
+        const { referenceImage, ...options } = imageOptions;
+        const fingerprint = digest(JSON.stringify({
+          command, cwd: resolve(), full: Boolean(values.full), options,
+          reference: referenceImage && digest(referenceImage),
+          jobs: jobs.map(({ prompt, explicitPath }) => ({ prompt, explicitPath })),
+        }));
+        checkpoint = await openCheckpoint(checkpointPath, {
+          resume: values.resume, fingerprint, paths: jobs.map(({ path }) => path),
+        });
+      }
+      try {
+        if (checkpoint) {
+          jobs = jobs.map((job, offset) => {
+            const path = checkpoint.paths[offset];
+            return { ...job, path, candidates: outputCandidates(path, command, values.background) };
+          });
+        }
+        return await runBatch(jobs, generate, { json: values.json, output, errorOutput, checkpoint, signal });
+      } finally {
+        await checkpoint?.close();
+      }
+    }
+
+    const { result, bytes } = await generateAsset(jobs[0], generate, (cost) => {
       if (!values.json) errorOutput.write(`Cost: ${formatCost(cost)}\n`);
     });
+    await saveOutput(result.path, bytes);
     output.write((values.json ? JSON.stringify(result) : result.path) + '\n');
     return 0;
   } catch (error) {
-    errorOutput.write(`orgen: ${error.message}\n`);
-    return 1;
+    errorOutput.write(`orgen: ${error.message}${retryHint(error.retryAfter)}\n`);
+    return signal?.aborted ? 130 : 1;
   }
 }

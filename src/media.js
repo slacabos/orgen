@@ -11,6 +11,10 @@ export function mediaExtensions(mediaType) {
   return extensions.get(mediaType) ?? [];
 }
 
+export const imageOutputExtensions = [...extensions]
+  .filter(([type]) => type.startsWith('image/'))
+  .map(([, suffixes]) => suffixes);
+
 export function decodeBase64(value, label) {
   if (typeof value !== 'string' || !value) {
     throw new Error(`OpenRouter returned no ${label} data.`);
@@ -60,25 +64,41 @@ export function imageMediaType(bytes, reportedType, transparent) {
 }
 
 export function validateMp3(bytes) {
-  let frameOffset = 0;
+  let offset = 0;
   if (bytes.toString('ascii', 0, 3) === 'ID3' && bytes.length >= 10) {
     // ID3v2 stores the tag length as four seven-bit integers.
     const sizeBytes = bytes.subarray(6, 10);
     if (sizeBytes.every((byte) => byte < 128)) {
-      frameOffset = 10 + sizeBytes.reduce((size, byte) => size * 128 + byte, 0);
-      if (bytes[3] === 4 && (bytes[5] & 0x10)) frameOffset += 10;
+      offset = 10 + sizeBytes.reduce((size, byte) => size * 128 + byte, 0);
+      if (bytes[3] === 4 && (bytes[5] & 0x10)) offset += 10;
     }
   }
-  if (frameOffset + 4 < bytes.length) {
-    const header = bytes.readUInt32BE(frameOffset);
-    const version = (header >>> 19) & 3;
-    const layer = (header >>> 17) & 3;
-    const bitrate = (header >>> 12) & 15;
-    const sampleRate = (header >>> 10) & 3;
-    if (header >>> 21 === 0x7ff && version !== 1 && layer === 1 &&
-        bitrate !== 0 && bitrate !== 15 && sampleRate !== 3) {
-      return;
-    }
+  let frames = 0;
+  while (offset + 4 <= bytes.length) {
+    const frameLength = mp3FrameLength(bytes.readUInt32BE(offset));
+    if (!frameLength || offset + frameLength > bytes.length) break;
+    offset += frameLength;
+    frames += 1;
   }
+  const hasId3v1 = bytes.length - offset === 128 && bytes.toString('ascii', offset, offset + 3) === 'TAG';
+  if (frames && (offset === bytes.length || hasId3v1)) return;
   throw new Error('OpenRouter returned invalid MP3 data.');
+}
+
+const mpeg1Bitrates = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+const mpeg2Bitrates = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+const mpeg1SampleRates = [44100, 48000, 32000];
+
+function mp3FrameLength(header) {
+  const version = (header >>> 19) & 3;
+  const layer = (header >>> 17) & 3;
+  const bitrateIndex = (header >>> 12) & 15;
+  const sampleRateIndex = (header >>> 10) & 3;
+  if (header >>> 21 !== 0x7ff || version === 1 || layer !== 1 ||
+      bitrateIndex === 0 || bitrateIndex === 15 || sampleRateIndex === 3) return 0;
+
+  const bitrate = (version === 3 ? mpeg1Bitrates : mpeg2Bitrates)[bitrateIndex] * 1000;
+  const sampleRate = mpeg1SampleRates[sampleRateIndex] / (version === 3 ? 1 : version === 2 ? 2 : 4);
+  const padding = (header >>> 9) & 1;
+  return Math.floor((version === 3 ? 144 : 72) * bitrate / sampleRate) + padding;
 }

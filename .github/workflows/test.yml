@@ -23,3 +23,5 @@ jobs:
         with:
           node-version: 24
       - run: npm test
+        env:
+          ORGEN_TEST_WINDOWS_KEYCHAIN: ${{ runner.os == 'Windows' && '1' || '0' }}
